@@ -1,5 +1,9 @@
 {
     "working-directory": "split-temporary",
+    "expectedToolVersions": {
+        "git-filter-repo": "2.38.0",
+        "git": "2.53.x"
+    },
     "projects": {
         "Flow": {
             "url": "https://github.com/neos/flow-development-collection.git",
