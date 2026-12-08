@@ -35,10 +35,65 @@ class Slicer
 
     public function run(string $payload): void
     {
+        $this->assertToolchain();
+
         [$projectConfiguration] = $this->processPayload($payload);
 
         $this->updateRepository($projectConfiguration);
         $this->split($projectConfiguration);
+    }
+
+    /**
+     * git-filter-repo does not produce identical hashes across versions, and neither
+     * does the underlying git fast-export/fast-import. To keep the hashes of already
+     * published versions stable, refuse to run with an unexpected toolchain.
+     *
+     * Configure the expected versions via "expectedToolVersions" in config.json:
+     *
+     *   "expectedToolVersions": {"git-filter-repo": "2.47.0", "git": "2.47.x"}
+     *
+     * Both keys are optional, an omitted key is not checked. A trailing ".x"
+     * in a git version acts as a wildcard for the last segment (feature releases
+     * must not change fast-export output, maintenance releases must be safe).
+     *
+     * @return void
+     */
+    protected function assertToolchain(): void
+    {
+        $expectedVersions = $this->configuration['expectedToolVersions'] ?? [];
+
+        if (isset($expectedVersions['git-filter-repo'])) {
+            [$exitCode, $output] = $this->execute('git-filter-repo --version', false);
+            $actualVersion = trim($output[0] ?? '');
+            if ($exitCode !== 0 || $actualVersion !== $expectedVersions['git-filter-repo']) {
+                echo sprintf(
+                    'ERROR: git-filter-repo version mismatch, expected %s, got %s. ' .
+                    'Different versions produce different commit hashes, aborting instead of breaking published versions.' . PHP_EOL,
+                    $expectedVersions['git-filter-repo'],
+                    $actualVersion !== '' ? $actualVersion : 'unknown'
+                );
+                exit(1);
+            }
+        }
+
+        if (isset($expectedVersions['git'])) {
+            [, $output] = $this->execute('git --version');
+            preg_match('/(\d+\.\d+(?:\.\d+)?)/', implode(' ', $output), $matches);
+            $actualVersion = $matches[1] ?? 'unknown';
+            $expectedVersion = $expectedVersions['git'];
+            $matchesExpectation = $actualVersion === $expectedVersion
+                || (substr($expectedVersion, -2) === '.x'
+                    && strpos($actualVersion, substr($expectedVersion, 0, -2) . '.') === 0);
+            if (!$matchesExpectation) {
+                echo sprintf(
+                    'ERROR: git version mismatch, expected %s, got %s. ' .
+                    'Different versions can produce different commit hashes, aborting instead of breaking published versions.' . PHP_EOL,
+                    $expectedVersion,
+                    $actualVersion
+                );
+                exit(1);
+            }
+        }
     }
 
     protected function processPayload(string $payload): array
@@ -180,41 +235,151 @@ class Slicer
     {
         echo sprintf('Pushing results to %s', $remote) . PHP_EOL;
 
-        // push things that look like version numbers
-        $this->pushAllMatchingRefFilter($remote, 'refs/heads/[0-9]*.[0-9]*');
+        $remoteRefs = $this->getRemoteRefs($remote);
 
-        // push main if it exists
-        $this->pushAllMatchingRefFilter($remote, 'refs/heads/main');
+        // push branches that look like version numbers, and main, if they changed.
+        // Branches map to dev versions on Packagist and are mutable by definition,
+        // so force-pushing an updated branch is fine.
+        $this->pushBranches($remote, 'refs/heads/[0-9]*.[0-9]*', $remoteRefs);
+        $this->pushBranches($remote, 'refs/heads/main', $remoteRefs);
 
-        // push tags
-        $this->execute(sprintf(
-            'git push -f --tags %s',
-            escapeshellarg($remote)
-        ));
+        // push tags: never overwrite an existing tag, they map to immutable
+        // Packagist versions and their references must never change.
+        $this->pushTags($remote, $remoteRefs);
     }
-    
+
     /**
-     * Push to given remote everything matching refFilter
-     * ONLY if it has a composer.json in it's root.
+     * Returns the refs currently present on the remote, as a map of
+     * fully qualified ref name => object hash.
+     *
+     * @param string $remote
+     * @return array<string, string>
+     */
+    protected function getRemoteRefs(string $remote): array
+    {
+        [, $output] = $this->execute(sprintf('git ls-remote %s', escapeshellarg($remote)));
+
+        $remoteRefs = [];
+        foreach ($output as $line) {
+            [$hash, $refname] = array_pad(explode("\t", trim($line), 2), 2, null);
+            if ($hash !== null && $refname !== null) {
+                $remoteRefs[$refname] = $hash;
+            }
+        }
+
+        return $remoteRefs;
+    }
+
+    /**
+     * Returns the local refs matching the given filter, as a map of
+     * fully qualified ref name => object hash.
+     *
+     * @param string $refFilter
+     * @return array<string, string>
+     */
+    protected function getLocalRefs(string $refFilter): array
+    {
+        [, $output] = $this->execute(sprintf(
+            "git for-each-ref --format='%%(refname) %%(objectname)' %s",
+            $refFilter
+        ));
+
+        $localRefs = [];
+        foreach ($output as $line) {
+            $parts = preg_split('/\s+/', trim($line));
+            if (is_array($parts) && count($parts) === 2) {
+                [$refname, $hash] = $parts;
+                $localRefs[$refname] = $hash;
+            }
+        }
+
+        return $localRefs;
+    }
+
+    /**
+     * Push to given remote everything matching refFilter, but only if it
+     * has a composer.json in its root and only refs that are new or changed
+     * on the remote. Force-pushes branches, as they are mutable.
      *
      * @param string $remote
      * @param string $refFilter
+     * @param array<string, string> $remoteRefs
      * @return void
      */
-    protected function pushAllMatchingRefFilter(string $remote, string $refFilter): void
+    protected function pushBranches(string $remote, string $refFilter, array $remoteRefs): void
     {
-        $preparedCommand = sprintf(
-            "git for-each-ref --format='%%(refname)' %s | " .
-            "while read refname ; do " .
-                "if test -n \"`git ls-tree \$refname composer.json`\"; then " .
-                    "git push -f %s \$refname ; " .
-                "fi ; " .
-            "done",
-            escapeshellarg($refFilter),
-            escapeshellarg($remote)
-        );
+        $refsToPush = [];
+        foreach ($this->getLocalRefs($refFilter) as $refname => $hash) {
+            if (isset($remoteRefs[$refname]) && $remoteRefs[$refname] === $hash) {
+                continue;
+            }
+            if (!$this->refHasComposerJson($refname)) {
+                continue;
+            }
+            $refsToPush[] = $refname;
+        }
 
-        $this->execute($preparedCommand);
+        if ($refsToPush === []) {
+            return;
+        }
+
+        $this->execute(sprintf(
+            'git push -f %s %s',
+            escapeshellarg($remote),
+            implode(' ', array_map('escapeshellarg', $refsToPush))
+        ));
+    }
+
+    /**
+     * Push tags that are new on the remote. If a tag already exists remotely
+     * and our recomputed hash for it differs, we abort: published Packagist
+     * versions are immutable, so existing tag references must never change.
+     *
+     * @param string $remote
+     * @param array<string, string> $remoteRefs
+     * @return void
+     */
+    protected function pushTags(string $remote, array $remoteRefs): void
+    {
+        $refsToPush = [];
+        foreach ($this->getLocalRefs('refs/tags/*') as $refname => $hash) {
+            if (!isset($remoteRefs[$refname])) {
+                $refsToPush[] = $refname;
+                continue;
+            }
+            if ($remoteRefs[$refname] === $hash) {
+                continue;
+            }
+            echo sprintf(
+                'ERROR: Refusing to push tag %s: remote is at %s but split produced %s. ' .
+                'Published versions are immutable, fix the toolchain or tag a new version instead!' . PHP_EOL,
+                $refname,
+                $remoteRefs[$refname],
+                $hash
+            );
+            exit(1);
+        }
+
+        if ($refsToPush === []) {
+            return;
+        }
+
+        // no --force: a failed push here means a race or a hash change, and must be investigated
+        $this->execute(sprintf(
+            'git push %s %s',
+            escapeshellarg($remote),
+            implode(' ', array_map('escapeshellarg', $refsToPush))
+        ));
+    }
+
+    /**
+     * @param string $refname
+     * @return bool
+     */
+    protected function refHasComposerJson(string $refname): bool
+    {
+        [, $output] = $this->execute(sprintf('git ls-tree %s composer.json', escapeshellarg($refname)), false);
+        return $output !== [];
     }
 
     protected function execute(string $command, bool $exitOnError = true): array
